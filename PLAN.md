@@ -30,5 +30,5 @@
 ## Phase 5 — publication
 - [x] Write README, market research, architecture, security, and changelog.
 - [x] Add CI workflow and example collector configuration.
-- [ ] Create the public repository and push.
-- [ ] Record the factory result JSON.
+- [x] Create the public repository and push.
+- [x] Record the factory result JSON.
