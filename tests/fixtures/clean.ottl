@@ -1,0 +1,10 @@
+set(log.attributes["deployment.environment"], "prod") where resource.attributes["service.name"] != nil
+delete_key(log.attributes, "http.request.header.authorization")
+keep_keys(resource.attributes, ["service.name", "service.version", "host.name"])
+set(span.name, Concat([span.attributes["http.method"], span.attributes["http.route"]], " "))
+set(span.status.code, STATUS_CODE_ERROR) where span.attributes["http.status_code"] >= 500
+set(datapoint.attributes["metric.unit"], metric.unit)
+merge_maps(resource.attributes, log.attributes, "upsert")
+replace_pattern(log.body, "\\b\\d{16}\\b", "[REDACTED]")
+set(log.attributes["tenant"], Coalesce([log.attributes["tenant.id"], log.attributes["tenant"], "unknown"]))
+set(span.attributes["http.target"], Concat([span.attributes["url.path"], span.attributes["url.query"]], "?")) where span.attributes["url.query"] != nil

@@ -1,0 +1,8 @@
+# Risky: compares a span field while writing a log target.
+set(log.body, span.name)
+# Risky: lookbehind is rejected by Go's RE2 engine.
+set(log.attributes["path"], IsMatch(log.attributes["path"], "(?<=admin)/"))
+# Risky: literal division by zero.
+set(log.attributes["ratio"], 10 / 0)
+# Risky: enum field assigned a string instead of a symbol.
+set(log.severity_number, "INFO")

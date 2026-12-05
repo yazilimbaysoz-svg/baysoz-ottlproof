@@ -1,0 +1,47 @@
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  transform/logs:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(log.attributes["deployment.environment"], "prod") where resource.attributes["service.name"] != nil
+          - delete_key(log.attributes, "http.request.header.authorization")
+          - replace_pattern(log.body, "\\b\\d{16}\\b", "[REDACTED]")
+          - set(log.attributes["tenant"], Coalesce([log.attributes["tenant.id"], log.attributes["tenant"], "unknown"]))
+  transform/traces:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - set(span.name, Concat([span.attributes["http.method"], span.attributes["http.route"]], " "))
+          - set(span.status.code, STATUS_CODE_ERROR) where span.attributes["http.status_code"] >= 500
+  transform/metrics:
+    error_mode: ignore
+    metric_statements:
+      - context: datapoint
+        statements:
+          - set(datapoint.attributes["metric.unit"], metric.unit)
+exporters:
+  debug:
+    verbosity: basic
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/logs]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      processors: [transform/traces]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [transform/metrics]
+      exporters: [debug]
