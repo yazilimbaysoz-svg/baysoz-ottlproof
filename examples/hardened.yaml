@@ -1,0 +1,70 @@
+# Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>
+# SPDX-License-Identifier: MIT
+# Attribution: Baysöz Labs <baysozlabs@proton.me>
+# Hardened allowlist config that neutralizes the full adversarial witness corpus.
+receivers:
+  otlp:
+    protocols:
+      grpc: {}
+exporters:
+  debug: {}
+processors:
+  transform/harden-logs:
+    error_mode: propagate
+    log_statements:
+      - context: log
+        conditions:
+          - 'IsMap(attributes)'
+        statements:
+          - 'set(body, "[REDACTED BODY]")'
+          - 'set(links, [])'
+          - 'keep_keys(attributes, ["http.request.method", "http.status_code", "http.route", "url.path", "db.system", "exception.type", "log.source", "service.version"])'
+          - 'keep_keys(resource, ["service.name", "service.version", "deployment.environment.name", "cloud.provider"])'
+  transform/harden-traces:
+    error_mode: propagate
+    span_statements:
+      - context: span
+        conditions:
+          - 'IsMap(attributes)'
+        statements:
+          - 'set(links, [])'
+          - 'keep_keys(attributes, ["http.request.method", "http.route", "db.system", "service.version"])'
+          - 'keep_keys(resource, ["service.name", "service.version", "deployment.environment.name", "cloud.provider"])'
+  transform/harden-metrics:
+    error_mode: propagate
+    metric_statements:
+      - context: datapoint
+        conditions:
+          - 'IsMap(attributes)'
+        statements:
+          - 'keep_keys(attributes, ["http.route", "service.version"])'
+          - 'keep_keys(resource, ["service.name", "service.version", "deployment.environment.name"])'
+  redaction/defense-in-depth:
+    error_mode: propagate
+    redact_all_types: true
+    allow_all_keys: false
+    blocked_values:
+      - key: authorization
+        value: ""
+      - key: api_key
+        value: ""
+      - key: token
+        value: ""
+      - key: cookie
+        value: ""
+      - key: password
+        value: ""
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/harden-logs, redaction/defense-in-depth]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      processors: [transform/harden-traces, redaction/defense-in-depth]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [transform/harden-metrics, redaction/defense-in-depth]
+      exporters: [debug]

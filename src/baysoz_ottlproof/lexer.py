@@ -1,254 +1,161 @@
-"""A small, strict lexer for the OpenTelemetry Transformation Language (OTTL)."""
+# Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>
+# SPDX-License-Identifier: MIT
+"""OTTL lexer with bounded nesting and exact source positions.
+
+Attribution: Baysöz Labs <baysozlabs@proton.me>
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
-from .ast import Loc
+from .errors import MAX_PAREN_DEPTH, MAX_SOURCE_LENGTH, MAX_TOKENS, OttlError
 
-_WHITESPACE = " \t\r\n\f\v"
-_IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
-_IDENT_CONT = _IDENT_START | set("0123456789")
-_HEX = set("0123456789abcdefABCDEF")
-_TWO_CHAR_OPS = ("==", "!=", "<=", ">=", "=>")
-_ONE_CHAR_OPS = set("<>+-*/=")
-_PUNCT = set("()[]{},.:")
-
-
-class OttlSyntaxError(Exception):
-    """Raised when OTTL source cannot be tokenized or parsed."""
-
-    def __init__(self, message: str, loc: Loc) -> None:
-        super().__init__(message)
-        self.message = message
-        self.loc = loc
+_OPERATORS = ("==", "!=", "<=", ">=", "=~", "!", "<", ">", "+", "-")
+_PUNCT = "(),[]{}.:"
 
 
 @dataclass(frozen=True)
 class Token:
     kind: str
-    value: Any
-    raw: str
-    loc: Loc
+    value: object
+    line: int
+    col: int
 
 
-def _loc(line: int, col: int, end_line: int, end_col: int) -> Loc:
-    return Loc(line, col, end_line, end_col)
-
-
-def _decode_string(raw: str, line: int, col: int) -> str:
-    out: list[str] = []
-    i = 1
-    end = len(raw) - 1
-    while i < end:
-        ch = raw[i]
-        if ch != "\\":
-            out.append(ch)
-            i += 1
-            continue
-        if i + 1 >= end:
-            raise OttlSyntaxError(
-                "dangling escape in string literal", _loc(line, col, line, col + 1)
-            )
-        esc = raw[i + 1]
-        i += 2
-        if esc == "\\":
-            out.append("\\")
-        elif esc == '"':
-            out.append('"')
-        elif esc == "/":
-            out.append("/")
-        elif esc == "n":
-            out.append("\n")
-        elif esc == "t":
-            out.append("\t")
-        elif esc == "r":
-            out.append("\r")
-        elif esc == "b":
-            out.append("\b")
-        elif esc == "f":
-            out.append("\f")
-        elif esc == "a":
-            out.append("\a")
-        elif esc == "v":
-            out.append("\v")
-        elif esc == "x":
-            hexpart = raw[i : i + 2]
-            if len(hexpart) != 2 or any(c not in _HEX for c in hexpart):
-                raise OttlSyntaxError("invalid \\x escape", _loc(line, col, line, col + 1))
-            out.append(chr(int(hexpart, 16)))
-            i += 2
-        elif esc == "u":
-            hexpart = raw[i : i + 4]
-            if len(hexpart) != 4 or any(c not in _HEX for c in hexpart):
-                raise OttlSyntaxError("invalid \\u escape", _loc(line, col, line, col + 1))
-            out.append(chr(int(hexpart, 16)))
-            i += 4
-        else:
-            raise OttlSyntaxError(
-                f"unknown escape sequence \\{esc} in string literal",
-                _loc(line, col, line, col + 1),
-            )
-    return "".join(out)
-
-
-def _decode_raw_string(raw: str) -> str:
-    return raw[1:-1]
-
-
-def tokenize(text: str, base_line: int = 1) -> list[Token]:
-    """Tokenize an OTTL logical statement.
-
-    ``text`` may contain newlines (continuation lines); ``base_line`` is the
-    absolute 1-based line number of the first character.
-    """
+def tokenize(source: str) -> list[Token]:
+    """Tokenize a single OTTL statement or condition."""
+    if len(source) > MAX_SOURCE_LENGTH:
+        raise OttlError("OTTL-COMPLEXITY", "statement exceeds maximum source length")
     tokens: list[Token] = []
-    i = 0
-    line = base_line
+    line = 1
     col = 1
-    n = len(text)
-
-    def advance(count: int = 1) -> None:
-        nonlocal i, line, col
-        for _ in range(count):
-            if i < n and text[i] == "\n":
-                line += 1
-                col = 1
-            else:
-                col += 1
-            i += 1
-
-    while i < n:
-        ch = text[i]
-
-        if ch in _WHITESPACE:
-            advance()
+    nesting = 0
+    idx = 0
+    length = len(source)
+    while idx < length:
+        char = source[idx]
+        if char in " \t\r":
+            idx += 1
+            col += 1
             continue
-
-        if ch == "#":
-            while i < n and text[i] != "\n":
-                advance()
+        if char == "\n":
+            idx += 1
+            line += 1
+            col = 1
             continue
-
-        start_line, start_col, start_i = line, col, i
-
-        if ch == '"':
-            advance()
-            escaped = False
-            while i < n:
-                cur = text[i]
-                if escaped:
-                    escaped = False
-                    advance()
+        if char in "'\"":
+            quote = char
+            start_line, start_col = line, col
+            idx += 1
+            col += 1
+            chars: list[str] = []
+            closed = False
+            while idx < length:
+                current = source[idx]
+                if current == "\n":
+                    raise OttlError(
+                        "OTTL-SYNTAX", "newline inside string literal", start_line, start_col
+                    )
+                if current == "\\":
+                    if idx + 1 >= length:
+                        raise OttlError(
+                            "OTTL-SYNTAX", "dangling escape in string", start_line, start_col
+                        )
+                    esc = source[idx + 1]
+                    escapes = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"'}
+                    if esc not in escapes:
+                        raise OttlError(
+                            "OTTL-SYNTAX",
+                            f"unsupported escape '\\{esc}'",
+                            start_line,
+                            start_col,
+                        )
+                    chars.append(escapes[esc])
+                    idx += 2
+                    col += 2
                     continue
-                if cur == "\\":
-                    escaped = True
-                    advance()
-                    continue
-                if cur == '"':
-                    advance()
+                if current == quote:
+                    idx += 1
+                    col += 1
+                    closed = True
                     break
-                advance()
-            else:
-                raise OttlSyntaxError(
-                    "unterminated string literal", _loc(start_line, start_col, line, col)
+                chars.append(current)
+                idx += 1
+                col += 1
+            if not closed:
+                raise OttlError(
+                    "OTTL-SYNTAX", "unterminated string literal", start_line, start_col
                 )
-            raw = text[start_i:i]
-            value = _decode_string(raw, start_line, start_col)
-            tokens.append(Token("STRING", value, raw, _loc(start_line, start_col, line, col)))
+            tokens.append(Token("STRING", "".join(chars), start_line, start_col))
             continue
-
-        if ch == "`":
-            advance()
-            while i < n and text[i] != "`":
-                advance()
-            if i >= n:
-                raise OttlSyntaxError(
-                    "unterminated raw string literal", _loc(start_line, start_col, line, col)
-                )
-            advance()
-            raw = text[start_i:i]
+        if char.isdigit() or (char == "-" and idx + 1 < length and source[idx + 1].isdigit()):
+            start_line, start_col = line, col
+            start = idx
+            if char == "-":
+                idx += 1
+                col += 1
+            while idx < length and source[idx].isdigit():
+                idx += 1
+                col += 1
+            is_float = False
+            if idx < length and source[idx] == "." and idx + 1 < length and source[idx + 1].isdigit():
+                is_float = True
+                idx += 1
+                col += 1
+                while idx < length and source[idx].isdigit():
+                    idx += 1
+                    col += 1
+            literal = source[start:idx]
             tokens.append(
-                Token(
-                    "STRING",
-                    _decode_raw_string(raw),
-                    raw,
-                    _loc(start_line, start_col, line, col),
-                )
+                Token("NUMBER", float(literal) if is_float else int(literal), start_line, start_col)
             )
             continue
-
-        if ch.isdigit() or (ch == "." and i + 1 < n and text[i + 1].isdigit()):
-            if ch == "0" and i + 1 < n and text[i + 1] in "xX":
-                advance(2)
-                hex_start = i
-                while i < n and text[i] in _HEX:
-                    advance()
-                hexpart = text[hex_start:i]
-                if not hexpart:
-                    raise OttlSyntaxError(
-                        "byte slice literal requires hexadecimal digits",
-                        _loc(start_line, start_col, line, col),
-                    )
-                if len(hexpart) % 2 != 0:
-                    raise OttlSyntaxError(
-                        "byte slice literal requires an even number of hex digits",
-                        _loc(start_line, start_col, line, col),
-                    )
-                tokens.append(
-                    Token(
-                        "BYTES",
-                        bytes.fromhex(hexpart),
-                        text[start_i:i],
-                        _loc(start_line, start_col, line, col),
-                    )
-                )
-                continue
-
-            is_double = False
-            while i < n and text[i].isdigit():
-                advance()
-            if i < n and text[i] == ".":
-                is_double = True
-                advance()
-                while i < n and text[i].isdigit():
-                    advance()
-            raw = text[start_i:i]
-            if is_double:
-                tokens.append(
-                    Token("DOUBLE", float(raw), raw, _loc(start_line, start_col, line, col))
-                )
+        if char.isalpha() or char == "_":
+            start_line, start_col = line, col
+            start = idx
+            while idx < length and (source[idx].isalnum() or source[idx] == "_"):
+                idx += 1
+                col += 1
+            word = source[start:idx]
+            if word in ("and", "or", "not", "where"):
+                tokens.append(Token("OP", word, start_line, start_col))
+            elif word in ("true", "false", "nil"):
+                value = {"true": True, "false": False, "nil": None}[word]
+                tokens.append(Token("LITERAL", value, start_line, start_col))
             else:
-                tokens.append(Token("INT", int(raw), raw, _loc(start_line, start_col, line, col)))
+                tokens.append(Token("IDENT", word, start_line, start_col))
             continue
-
-        if ch in _IDENT_START:
-            while i < n and text[i] in _IDENT_CONT:
-                advance()
-            raw = text[start_i:i]
-            tokens.append(Token("IDENT", raw, raw, _loc(start_line, start_col, line, col)))
+        matched = next((op for op in _OPERATORS if source.startswith(op, idx)), None)
+        if matched is not None:
+            tokens.append(Token("OP", matched, line, col))
+            idx += len(matched)
+            col += len(matched)
             continue
-
-        two = text[i : i + 2]
-        if two in _TWO_CHAR_OPS:
-            advance(2)
-            tokens.append(Token("OP", two, two, _loc(start_line, start_col, line, col)))
-            continue
-
-        if ch in _ONE_CHAR_OPS:
-            advance()
-            tokens.append(Token("OP", ch, ch, _loc(start_line, start_col, line, col)))
-            continue
-
-        if ch in _PUNCT:
-            advance()
-            tokens.append(Token("PUNCT", ch, ch, _loc(start_line, start_col, line, col)))
-            continue
-
-        raise OttlSyntaxError(
-            f"unexpected character {ch!r}", _loc(start_line, start_col, line, col + 1)
-        )
-
-    tokens.append(Token("EOF", None, "", _loc(line, col, line, col)))
+        if char in "([{":
+            nesting += 1
+            if nesting > MAX_PAREN_DEPTH:
+                raise OttlError(
+                    "OTTL-DEPTH",
+                    f"expression nesting exceeds depth limit {MAX_PAREN_DEPTH}",
+                    line,
+                    col,
+                )
+            tokens.append(Token("PUNCT", char, line, col))
+        elif char in ")]}":
+            nesting -= 1
+            if nesting < 0:
+                raise OttlError("OTTL-SYNTAX", "unmatched closing delimiter", line, col)
+            tokens.append(Token("PUNCT", char, line, col))
+        elif char in _PUNCT:
+            tokens.append(Token("PUNCT", char, line, col))
+        else:
+            raise OttlError("OTTL-SYNTAX", f"unexpected character {char!r}", line, col)
+        idx += 1
+        col += 1
+    if nesting != 0:
+        raise OttlError("OTTL-SYNTAX", "unclosed delimiter", line, col)
+    if len(tokens) > MAX_TOKENS:
+        raise OttlError("OTTL-COMPLEXITY", "statement exceeds maximum token count")
+    tokens.append(Token("EOF", None, line, col))
     return tokens

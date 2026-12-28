@@ -1,0 +1,57 @@
+# Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>
+# SPDX-License-Identifier: MIT
+# Attribution: Baysöz Labs <baysozlabs@proton.me>
+# Deliberately vulnerable collector config used as an adversarial audit fixture.
+receivers:
+  otlp:
+    protocols:
+      grpc: {}
+exporters:
+  debug: {}
+processors:
+  transform/leaky:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - 'attributes["http.request.method"] == "GET"'
+        statements:
+          - 'delete_matching_keys(attributes, "(?i)^authorization$")'
+          - 'replace_pattern(attributes["body"], "(?i)Bearer [A-Za-z0-9]+", "[REDACTED]")'
+          - 'set(attributes["url_copy"], attributes["url.full"])'
+          - 'flatten(attributes, "req.", 3)'
+    span_statements:
+      - context: span
+        statements:
+          - 'set(span.name, ToLowerCase(span.name)) where span.name == "GET /v1/orders/:id"'
+  transform/broken:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - 'tolowercase(attributes["url.path"])'
+          - 'RedactSecrets(attributes["authorization"])'
+          - 'set(attributes["http.request.method"], "GET"),'
+          - 'set(attributes["deep"], (((((((((((((((((((((((((((((("a")))))))))))))))))))))))))))))))'
+  filter/failopen:
+    error_mode: ignore
+    logs:
+      conditions:
+        - 'attributes["http.request.method"] == "GET"'
+  redaction/partial:
+    error_mode: ignore
+    redact_all_types: false
+    allow_all_keys: false
+    blocked_values:
+      - key: authorization
+        value: ""
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/leaky, transform/broken, filter/failopen, redaction/partial]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      processors: [transform/leaky, redaction/partial]
+      exporters: [debug]

@@ -1,23 +1,15 @@
-"""baysoz-ottlproof — offline OTTL static conformance oracle.
+# Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>
+# SPDX-License-Identifier: MIT
+"""Offline OpenTelemetry Transformation Language (OTTL) conformance and adversarial-witness oracle.
 
-Baysöz Labs <baysozlabs@proton.me>
+Attribution: Baysöz Labs <baysozlabs@proton.me>
 """
 
 from __future__ import annotations
 
-__all__ = [
-    "__author__",
-    "__email__",
-    "__version__",
-    "PROJECT_URL",
-    "VENDOR",
-]
+from .attribution import ATTRIBUTION, CONTACT, VENDOR, VERSION
 
-__version__ = "1.0.0"
-__author__ = "Baysöz Labs"
-__email__ = "baysozlabs@proton.me"
-VENDOR = "Baysöz Labs <baysozlabs@proton.me>"
-PROJECT_NAME = "baysoz-ottlproof"
-PROJECT_URL = "https://github.com/yazilimbaysoz-svg/baysoz-ottlproof"
+__version__ = VERSION
+__author__ = f"{VENDOR} <{CONTACT}>"
 
-VERSION_BANNER = f"{PROJECT_NAME} {__version__} — {VENDOR}"
+__all__ = ["__author__", "__version__", "ATTRIBUTION", "CONTACT", "VENDOR"]

@@ -1,243 +1,207 @@
-"""Source ingestion: OTTL statement splitting and collector YAML extraction."""
+# Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>
+# SPDX-License-Identifier: MIT
+"""OpenTelemetry Collector configuration extraction for Baysöz Labs <baysozlabs@proton.me>."""
 
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from .lexer import OttlSyntaxError, _decode_string
+from . import yamlsubset
+from .errors import OttlError
+
+SIGNAL_BLOCK_KEYS = {
+    "log_statements": ("logs", "log"),
+    "logs": ("logs", "log"),
+    "span_statements": ("traces", "span"),
+    "trace_statements": ("traces", "span"),
+    "traces": ("traces", "span"),
+    "metric_statements": ("metrics", "datapoint"),
+    "metrics": ("metrics", "datapoint"),
+    "profile_statements": ("profiles", "log"),
+}
+VALID_SIGNALS = frozenset({"logs", "traces", "metrics", "profiles"})
 
 
 @dataclass(frozen=True)
-class RawStatement:
-    text: str
-    line: int
+class StatementBlock:
+    signal: str
+    context: str
+    statements: tuple[str, ...]
+    conditions: tuple[str, ...]
+    processor: str
+    error_mode: str
 
 
-def _balance_ahead(text: str, start: int, depth: int) -> bool:
-    """Return True when the bracket stack closes again before end of text."""
-    in_string = False
-    in_raw = False
-    in_comment = False
-    escaped = False
-    index = start
-    length = len(text)
-    while index < length:
-        ch = text[index]
-        if in_comment:
-            if ch == "\n":
-                in_comment = False
-            index += 1
+@dataclass(frozen=True)
+class FilterRule:
+    signal: str
+    conditions: tuple[str, ...]
+    processor: str
+    error_mode: str
+
+
+@dataclass(frozen=True)
+class RedactionRule:
+    processor: str
+    blocked_values: tuple[tuple[str, str, bool], ...]
+    redact_all_types: bool
+    allow_all_keys: bool
+    allow_all_values: bool
+    error_mode: str
+
+
+@dataclass
+class CollectorConfig:
+    processors: dict[str, dict[str, object]]
+    pipelines: dict[str, tuple[str, ...]]
+    blocks: tuple[StatementBlock, ...] = ()
+    filters: tuple[FilterRule, ...] = ()
+    redactions: tuple[RedactionRule, ...] = ()
+    error_modes: dict[str, str] = field(default_factory=dict)
+    notes: tuple[str, ...] = ()
+
+
+def _as_list(value: object, where: str) -> list[object]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    raise OttlError("OTTL-CONFIG", f"{where} must be a sequence")
+
+
+def _as_strings(value: object, where: str) -> tuple[str, ...]:
+    items = _as_list(value, where)
+    result: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise OttlError("OTTL-CONFIG", f"{where} entries must be strings")
+        result.append(item)
+    return tuple(result)
+
+
+def _processor_name(key: str) -> tuple[str, str]:
+    if "/" in key:
+        name, _, suffix = key.partition("/")
+        return name, suffix
+    return key, ""
+
+
+def _check_error_mode(raw: dict[str, object], processor: str) -> str:
+    mode = raw.get("error_mode", "ignore")
+    if not isinstance(mode, str) or mode not in ("ignore", "silent", "propagate"):
+        raise OttlError(
+            "OTTL-CONFIG", f"processor '{processor}' has invalid error_mode {mode!r}"
+        )
+    return mode
+
+
+def load_config(source: str) -> CollectorConfig:
+    """Parse a collector YAML document into typed OTTL processing blocks."""
+    raw = yamlsubset.loads(source)
+    processors_raw = raw.get("processors", {})
+    if not isinstance(processors_raw, dict):
+        raise OttlError("OTTL-CONFIG", "'processors' must be a mapping")
+    processors: dict[str, dict[str, object]] = {}
+    for key, value in processors_raw.items():
+        if not isinstance(value, dict):
+            raise OttlError("OTTL-CONFIG", f"processor '{key}' must be a mapping")
+        processors[key] = value
+
+    service = raw.get("service", {})
+    if not isinstance(service, dict):
+        raise OttlError("OTTL-CONFIG", "'service' must be a mapping")
+    pipelines_raw = service.get("pipelines", {})
+    if not isinstance(pipelines_raw, dict):
+        raise OttlError("OTTL-CONFIG", "'service.pipelines' must be a mapping")
+    pipelines: dict[str, tuple[str, ...]] = {}
+    for signal, body in pipelines_raw.items():
+        if signal not in VALID_SIGNALS:
             continue
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            index += 1
-            continue
-        if in_raw:
-            if ch == "`":
-                in_raw = False
-            index += 1
-            continue
-        if ch == '"':
-            in_string = True
-        elif ch == "`":
-            in_raw = True
-        elif ch == "#":
-            in_comment = True
-        elif ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        if depth <= 0:
-            return True
-        index += 1
-    return depth <= 0
+        if not isinstance(body, dict):
+            raise OttlError("OTTL-CONFIG", f"pipeline '{signal}' must be a mapping")
+        pipelines[signal] = _as_strings(body.get("processors", []), f"pipelines.{signal}.processors")
+        for proc in pipelines[signal]:
+            if proc not in processors:
+                raise OttlError("OTTL-CONFIG", f"pipeline '{signal}' references unknown processor '{proc}'")
 
+    blocks: list[StatementBlock] = []
+    filters: list[FilterRule] = []
+    redactions: list[RedactionRule] = []
+    error_modes: dict[str, str] = {}
+    notes: list[str] = []
 
-def split_statements(text: str, start_line: int = 1) -> list[RawStatement]:
-    """Split a text blob into logical OTTL statements.
+    for proc_name, body in processors.items():
+        proc_type, _ = _processor_name(proc_name)
+        mode = _check_error_mode(body, proc_name)
+        error_modes[proc_name] = mode
+        if proc_type == "transform":
+            for key, (signal, default_context) in SIGNAL_BLOCK_KEYS.items():
+                if key not in body:
+                    continue
+                entries = _as_list(body[key], f"{proc_name}.{key}")
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        raise OttlError("OTTL-CONFIG", f"{proc_name}.{key} entries must be mappings")
+                    context = str(entry.get("context", default_context))
+                    blocks.append(
+                        StatementBlock(
+                            signal=signal,
+                            context=context,
+                            statements=_as_strings(
+                                entry.get("statements", []), f"{proc_name}.{key}.statements"
+                            ),
+                            conditions=_as_strings(
+                                entry.get("conditions", []), f"{proc_name}.{key}.conditions"
+                            ),
+                            processor=proc_name,
+                            error_mode=str(entry.get("error_mode", mode)),
+                        )
+                    )
+        elif proc_type == "filter":
+            for signal in VALID_SIGNALS:
+                if signal not in body:
+                    continue
+                entry = body[signal]
+                if not isinstance(entry, dict):
+                    raise OttlError("OTTL-CONFIG", f"{proc_name}.{signal} must be a mapping")
+                filters.append(
+                    FilterRule(
+                        signal=signal,
+                        conditions=_as_strings(
+                            entry.get("conditions", []), f"{proc_name}.{signal}.conditions"
+                        ),
+                        processor=proc_name,
+                        error_mode=str(entry.get("error_mode", mode)),
+                    )
+                )
+        elif proc_type == "redaction":
+            blocked: list[tuple[str, str, bool]] = []
+            for item in _as_list(body.get("blocked_values", []), f"{proc_name}.blocked_values"):
+                if not isinstance(item, dict):
+                    raise OttlError("OTTL-CONFIG", "blocked_values entries must be mappings")
+                key = str(item.get("key", ""))
+                value = str(item.get("value", ""))
+                is_regex = bool(item.get("regex", False))
+                blocked.append((key, value, is_regex))
+            redactions.append(
+                RedactionRule(
+                    processor=proc_name,
+                    blocked_values=tuple(blocked),
+                    redact_all_types=bool(body.get("redact_all_types", False)),
+                    allow_all_keys=bool(body.get("allow_all_keys", False)),
+                    allow_all_values=bool(body.get("allow_all_values", False)),
+                    error_mode=mode,
+                )
+            )
+        elif proc_type not in ("batch", "memory_limiter", "resourcedetection", "resource"):
+            notes.append(f"opaque processor '{proc_name}' modeled as pass-through")
 
-    Newlines terminate a statement when brackets are balanced.  Multi-line
-    statements are supported while they remain balanced, but an unbalanced
-    fragment is flushed at its newline so a single malformed line cannot
-    swallow the rest of a file.
-    """
-    result: list[RawStatement] = []
-    buffer: list[str] = []
-    buf_line: int | None = None
-    depth = 0
-    in_string = False
-    in_raw = False
-    in_comment = False
-    escaped = False
-    line = start_line
-    index = 0
-    length = len(text)
-
-    def mark() -> None:
-        nonlocal buf_line
-        if buf_line is None:
-            buf_line = line
-
-    def flush() -> None:
-        nonlocal buffer, buf_line
-        statement = "".join(buffer).strip()
-        if statement:
-            result.append(RawStatement(statement, buf_line if buf_line is not None else line))
-        buffer = []
-        buf_line = None
-
-    while index < length:
-        ch = text[index]
-
-        if in_comment:
-            if ch == "\n":
-                in_comment = False
-                if depth == 0 or not _balance_ahead(text, index + 1, depth):
-                    flush()
-                    depth = 0
-                else:
-                    buffer.append(ch)
-                line += 1
-            index += 1
-            continue
-
-        if in_string:
-            if ch == "\n":
-                flush()
-                in_string = False
-                escaped = False
-                depth = 0
-                line += 1
-                index += 1
-                continue
-            mark()
-            buffer.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            index += 1
-            continue
-
-        if in_raw:
-            mark()
-            buffer.append(ch)
-            if ch == "`":
-                in_raw = False
-            index += 1
-            continue
-
-        if ch == '"':
-            mark()
-            in_string = True
-            buffer.append(ch)
-            index += 1
-            continue
-
-        if ch == "`":
-            mark()
-            in_raw = True
-            buffer.append(ch)
-            index += 1
-            continue
-
-        if ch == "#":
-            in_comment = True
-            index += 1
-            continue
-
-        if ch in "([{":
-            mark()
-            depth += 1
-            buffer.append(ch)
-            index += 1
-            continue
-
-        if ch in ")]}":
-            mark()
-            if depth > 0:
-                depth -= 1
-            buffer.append(ch)
-            index += 1
-            continue
-
-        if ch == "\n":
-            if depth == 0 or not _balance_ahead(text, index + 1, depth):
-                flush()
-                depth = 0
-            else:
-                buffer.append(ch)
-            line += 1
-            index += 1
-            continue
-
-        if not ch.isspace():
-            mark()
-        buffer.append(ch)
-        index += 1
-
-    flush()
-    return result
-
-
-_STATEMENTS_KEY = re.compile(r"^(\s*)statements\s*:\s*(.*)$")
-
-
-def _yaml_scalar(raw: str) -> str:
-    item = raw.strip()
-    if not item or item.startswith("#"):
-        return ""
-    if item.startswith("|") or item.startswith(">"):
-        return ""
-    if len(item) >= 2 and item[0] == "'" and item[-1] == "'":
-        return item[1:-1].replace("''", "'")
-    if len(item) >= 2 and item[0] == '"' and item[-1] == '"':
-        try:
-            return _decode_string(item, 1, 1)
-        except OttlSyntaxError:
-            return item[1:-1]
-    marker = item.find(" #")
-    if marker != -1:
-        item = item[:marker].rstrip()
-    return item
-
-
-def extract_collector_statements(text: str, start_line: int = 1) -> list[RawStatement]:
-    """Best-effort extraction of ``processors.*.statements`` list items from YAML.
-
-    This intentionally implements only the narrow, unambiguous YAML subset used
-    by collector transform/attributes processors.  It never mutates the input.
-    """
-    lines = text.splitlines()
-    result: list[RawStatement] = []
-    index = 0
-    while index < len(lines):
-        match = _STATEMENTS_KEY.match(lines[index])
-        if match is None:
-            index += 1
-            continue
-        key_indent = len(match.group(1))
-        index += 1
-        while index < len(lines):
-            raw_line = lines[index]
-            stripped = raw_line.strip()
-            if not stripped or stripped.startswith("#"):
-                index += 1
-                continue
-            indent = len(raw_line) - len(raw_line.lstrip(" "))
-            if indent <= key_indent:
-                break
-            if stripped.startswith("- "):
-                scalar = _yaml_scalar(stripped[2:])
-                if scalar:
-                    result.append(RawStatement(scalar, start_line + index))
-            index += 1
-    return result
+    return CollectorConfig(
+        processors=processors,
+        pipelines=pipelines,
+        blocks=tuple(blocks),
+        filters=tuple(filters),
+        redactions=tuple(redactions),
+        error_modes=error_modes,
+        notes=tuple(notes),
+    )

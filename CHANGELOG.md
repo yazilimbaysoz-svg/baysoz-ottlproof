@@ -1,27 +1,25 @@
-# Changelog
+<!-- Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>; SPDX-License-Identifier: MIT -->
+# Changelog — baysoz-ottlproof
 
-All notable changes to this project are documented here. The format follows
-Keep a Changelog and the project adheres to Semantic Versioning.
+**Attribution: Baysöz Labs <baysozlabs@proton.me>**
 
-## [1.0.0] — 2026-12-05
+All notable changes are documented here. Versions follow Semantic Versioning.
+
+## [1.0.0] — 2026-12-28
 
 ### Added
+- Bounded OTTL lexer, recursive-descent parser and frozen AST with line/column spans.
+- 40 deterministic OTTL editors and converters with strict arity and type checks.
+- Context-scoped `TelemetryRecord` evaluator modeling `ignore`, `silent` and
+  `propagate` `error_mode` behavior.
+- Safe declarative YAML subset loader and OpenTelemetry Collector config extractor
+  for `transform`, `filter`, `redaction` and `service.pipelines`.
+- Secret/PII classifier covering nested maps, free-text bodies, JSON-in-body,
+  base64 `bytesValue`, unicode confusables and span link attributes.
+- 26 deterministic adversarial OTLP witnesses and 24 CWE-mapped rules.
+- `audit`, `explain`, `witnesses` and `rules` CLI commands with text, JSON and
+  SARIF 2.1.0 output, stable fingerprints and `--fail-on` severity gates.
+- Vulnerable and hardened reference collector configs, pytest suite and CI workflow.
 
-- Offline OTTL analyzer with lexer, parser, AST, type inference, and signal-context
-  resolution for `log`, `span`, `spanevent`, `metric`, `datapoint`, `profile`,
-  `resource`, and `scope`.
-- 21-rule conformance catalogue covering unknown functions, arity, argument errors,
-  type mismatches, non-writable targets, unknown and read-only paths, enum
-  validation, regex validity and RE2 compatibility, math errors, division by zero,
-  invalid operands, non-boolean conditions, hard-coded secrets, context restrictions
-  and conflicts, constant conditions, invalid enum parameters, and duplicate
-  targets.
-- Text, JSON, and SARIF 2.1.0 reporters with deterministic ordering.
-- CLI supporting OTTL text files, collector YAML, stdin, repeated `--statements`,
-  `--context`, `--format`, `--output`, `--min-severity`, `--fail-on`,
-  `--list-rules`, and `--version`.
-- Automatic extraction of `processors.*.statements` from collector YAML without a
-  YAML dependency.
-- Comprehensive test suite including a trigger for every rule, clean and adversarial
-  fixtures, determinism checks, and CLI coverage.
-- CI workflow running tests, lint, semgrep, and a SARIF code-scanning upload.
+---
+Baysöz Labs <baysozlabs@proton.me>

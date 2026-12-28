@@ -1,101 +1,80 @@
+<!-- Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>; SPDX-License-Identifier: MIT -->
 # Architecture — baysoz-ottlproof
 
-The tool is a single-pass, offline static analyzer. It never executes OTTL and
-never contacts the network.
+**Attribution: Baysöz Labs <baysozlabs@proton.me>**
 
-```
-source text / collector YAML
-        │
-        ▼
-config.py ── split_statements / extract_collector_statements
-        │        (balanced-bracket aware, malformed fragments isolated)
-        ▼
-lexer.py ── tokens with Go-style string semantics
-        ▼
-parser.py ── precedence-climbing AST (calls, paths, lambdas, where clause)
-        ▼
-contexts.py ── path resolution + signal-context schema + enum catalogue
-        │
-registry.py ── function signatures, parameter types, RE2 flags
-        │
-        ▼
-analyzer.py ── inference + 21 rules + deterministic diagnostics
-        ▼
-report.py ── text / JSON / SARIF 2.1.0
-        ▼
-cli.py ── file, YAML, stdin, --statements, severity gating, exit codes
+## Pipeline overview
+
+```text
+Collector YAML ──▶ yamlsubset ──▶ config ──▶ parser/lexer ──▶ rules
+                                     │             │
+Adversarial corpus (26 OTLP records) ─┴──▶ evaluator ◀── functions (40 real OTTL ops)
+                                             │
+                                        redaction (secret/PII classifier)
+                                             │
+                                   audit engine (findings, stats)
+                                             │
+                        text  |  JSON  |  SARIF 2.1.0  ──▶ --fail-on CI gate
 ```
 
-## Modules
+## Module responsibilities
 
 | Module | Responsibility |
 | --- | --- |
-| `config.py` | Splits OTTL text into statements while respecting strings, comments, and balanced brackets. Extracts `statements:` list scalars from collector YAML using a deliberately narrow, allocation-only parser. |
-| `lexer.py` | Tokenizes identifiers, numbers, strings (Go escapes, raw strings, byte literals), operators, and comments with line/column tracking. |
-| `parser.py` | Recursive-descent/precedence-climbing parser producing immutable AST nodes. Rejects malformed input with a source location. |
-| `contexts.py` | Schema for every signal context, auxiliary-root rules, enum groups and symbols, read-only fields, relative-path hints, and path resolution. |
-| `registry.py` | Declarative signatures for the OTTL function set, including parameter types, setters, regex parameters, enum parameters, list element types, and valid contexts. |
-| `analyzer.py` | Infers types with per-statement memoization, performs assignment checks, validates calls, checks enum symbols and RE2 compatibility, scans for secrets, detects duplicate targets, and builds stable diagnostics. |
-| `rules.py` | Single source of truth for rule codes, slugs, titles, descriptions, help text, and severities. |
-| `report.py` | Renders the immutable `AnalysisResult` as human text, machine JSON, or SARIF 2.1.0 with taxonomy and locations. |
-| `cli.py` | Argument parsing, input collection, filtering by severity, output routing, and exit-code policy. |
+| `attribution.py` | Vendor, contact, version and SARIF schema constants |
+| `yamlsubset.py` | Safe YAML subset loader; forbids anchors, aliases, tags and duplicate keys |
+| `errors.py` | `OttlError` and hard resource bounds (`MAX_PAREN_DEPTH=24`, `MAX_AST_DEPTH=48`, `MAX_TOKENS=4096`) |
+| `lexer.py` | OTTL tokenizer with exact line/column spans, string escapes and nesting guard |
+| `ast_nodes.py` | Frozen AST dataclasses (`Literal`, `PathExpr`, `CallExpr`, `BinaryExpr`, `Statement`) |
+| `parser.py` | Recursive-descent parser for OTTL statements, `where` clauses and conditions |
+| `functions.py` | 40 real OTTL editors/converters with arity, type and regex checks |
+| `evaluator.py` | `TelemetryRecord`, context-scoped path resolution and `error_mode` semantics |
+| `config.py` | Extraction of `transform`, `filter`, `redaction` blocks and `service.pipelines` wiring |
+| `redaction.py` | Secret/PII detection across nested maps, free text, JSON, base64 `bytesValue`, unicode confusables |
+| `witnesses.py` | 26 deterministic hostile records spanning logs, traces and metrics |
+| `rules.py` | 24 catalog rules with severity, CWE, remediation and upstream issue evidence |
+| `audit.py` | Full simulation, bypass/drift/coverage analysis, deterministic sorting, SARIF emission |
+| `cli.py` | `audit`, `explain`, `witnesses`, `rules` subcommands with `--version` attribution |
 
-## Correctness invariants
+## Execution semantics
 
-1. **Per-statement isolation.** AST nodes are short-lived; memo and path caches are
-   cleared before each statement so Python object-id reuse can never leak a type
-   from a previous statement.
-2. **Deterministic ordering.** Diagnostics sort by `(uri, line, col, rule, message)`.
-   JSON and SARIF are byte-for-byte stable.
-3. **Conservative typing.** `ANY` is accepted everywhere. An unknown type never
-   produces a speculative finding.
-4. **No secret echo.** The secret rule reports the pattern class and location but
-   never reproduces the matched value.
-5. **Input safety.** Files are read as UTF-8 text; the analyzer never writes to the
-   analyzed paths. Output is written only to an explicit `--output` target.
-6. **No hidden state.** The library exposes pure `analyze_text`, `analyze_sources`,
-   and `render_*` functions. The CLI is a thin wrapper.
+1. **Configuration intake.** `yamlsubset.loads` parses only declarative YAML.
+   Anchors, aliases and custom tags are rejected to prevent indirect config
+   shadowing from evading static review. `config.load_config` resolves processor
+   names (`transform/foo` → `transform`) and validates pipeline references.
+2. **Static pass.** Every statement and condition is parsed. Lexer/parser errors
+   (`OTTL-DEPTH`, `OTTL-SYNTAX`, `OTTL-FUNCTION-CASE`, `OTTL-COMPLEXITY`) are
+   surfaced before any witness is executed. Path roots are checked against the
+   declared context and signal. High-cardinality writes and destructive key
+   patterns are flagged statically.
+3. **Adversarial simulation.** Each witness is deep-cloned and threaded through
+   its signal's ordered processor chain:
+   - `transform`: block `conditions` (AND) gate statement execution; each
+     statement is evaluated under its `error_mode` (`ignore`, `silent`,
+     `propagate`).
+   - `filter`: false conditions drop the record; a condition error under
+     `ignore` is a fail-open (`OTTL-FILTER-FAILOPEN`).
+   - `redaction`: modeled `blocked_values` coverage; `redact_all_types: false`
+     leaves base64 `bytesValue` untouched and span links are never redacted,
+     matching upstream 2026 behavior.
+4. **Diff oracle.** `redaction.scan_record` runs on the pre- and post-pipeline
+   record. Any surviving or newly introduced sensitive slot yields
+   `OTTL-REDACTION-BYPASS` plus targeted diagnostics for base64, span-link and
+   unicode-confusable encodings. Reports contain only masked evidence and
+   truncated SHA-256 digests, never raw secrets.
+5. **Deterministic output.** Findings are sorted by descending severity, rule ID,
+   witness ID, location and fingerprint. No timestamps, random IDs or wall-clock
+   values enter the output.
 
-## Signal-context model
+## Limits and non-goals
 
-Each statement is resolved in one primary context. Paths rooted at
-`resource`, `scope`, and the context's documented auxiliary roots are allowed. If
-a statement mixes signal roots that cannot coexist (for example `log` with `span`),
-the analyzer selects the first signal context and reports `OTTL016`. Relative field
-hints such as `body`, `status`, `value_double`, and `type` are used when no explicit
-signal root appears.
+- Not a full Go OTTL runtime; unsupported functions are reported explicitly
+  (`OTTL-FUNCTION`) instead of being silently stubbed.
+- No network calls, no collector binary execution, no local LLMs.
+- YAML support covers the standard OpenTelemetry Collector declarative subset;
+  exotic YAML features are intentionally rejected.
+- Go/re2 and Python `re` differ on a small set of regex features; the oracle
+  flags nested-quantifier backtracking risk conservatively.
 
-## Rule catalogue
-
-| Code | Severity | Slug |
-| --- | --- | --- |
-| OTTL001 | error | unknown-function |
-| OTTL002 | error | arity-mismatch |
-| OTTL003 | error | argument-error |
-| OTTL004 | error | type-mismatch |
-| OTTL005 | error | target-not-writable |
-| OTTL006 | error | unknown-path |
-| OTTL007 | error | read-only-target |
-| OTTL008 | error | invalid-enum |
-| OTTL009 | error | invalid-regex |
-| OTTL010 | error | invalid-math |
-| OTTL011 | error | divide-by-zero |
-| OTTL012 | error | invalid-operand |
-| OTTL013 | error | condition-not-boolean |
-| OTTL014 | error | hardcoded-secret |
-| OTTL015 | error | context-restriction |
-| OTTL016 | error | context-conflict |
-| OTTL017 | warning | constant-condition |
-| OTTL018 | error | invalid-enum-value |
-| OTTL019 | error | re2-incompatible-regex |
-| OTTL020 | warning | duplicate-target |
-| OTTL021 | error | syntax-error |
-
-## Extension points
-
-- Add a rule: declare it in `rules.py`, emit it from `analyzer.py`, add a trigger to
-  `tests/test_integration.py`.
-- Add a function: append a `FuncSpec` in `registry.py`.
-- Add a context or field: extend `contexts.py`; `AUX_ROOTS` controls conflict
-  detection.
-- Add an output format: extend `render` in `report.py` and the CLI choices.
+---
+Baysöz Labs <baysozlabs@proton.me>

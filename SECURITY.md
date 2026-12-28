@@ -1,40 +1,43 @@
-# Security policy — baysoz-ottlproof
+<!-- Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>; SPDX-License-Identifier: MIT -->
+# Security Policy — baysoz-ottlproof
 
-Baysöz Labs <baysozlabs@proton.me>
+**Attribution: Baysöz Labs <baysozlabs@proton.me>**
 
-## Supported versions
+## Reporting
 
-Only the latest 1.x release receives security fixes.
-
-## Reporting a vulnerability
-
-Email **baysozlabs@proton.me** with a description, a minimal reproducer, and the
-affected version. Do not open a public issue for an unfixed vulnerability. Expect
-an acknowledgement within seven days.
+Report vulnerabilities privately to **Baysöz Labs <baysozlabs@proton.me>**. Do
+not open public issues for exploitable findings. We acknowledge reports within
+72 hours and aim to ship a fix within 14 days.
 
 ## Threat model
 
-`baysoz-ottlproof` is an offline static analyzer. It reads text and emits a report.
-It does not execute OTTL, evaluate telemetry, load plugins, or make network calls.
+`baysoz-ottlproof` runs offline in CI over untrusted collector YAML and
+production-derived OTLP JSON. Defenses:
 
-- **Input files** are treated as untrusted text. Reading is UTF-8 and bounded by
-  the caller. The analyzer never writes to an input path.
-- **Output** goes to stdout unless `--output FILE` is given; the target is chosen by
-  the operator.
-- **Regular expressions** from analyzed input are passed to Python's `re.compile`
-  only for syntax validation, after RE2-incompatibility checks. No input-derived
-  pattern is used to scan untrusted data.
-- **Secrets**: the hard-coded-secret rule reports a pattern class and location but
-  never reproduces the matched value, so SARIF and logs do not become a secret
-  disclosure channel.
-- **Dependencies**: none at runtime. The build uses hatchling; CI additionally uses
-  pytest, ruff, and semgrep.
-- **Determinism** is a security property for CI gates: identical input yields
-  identical output, preventing a gate from being bypassed by ordering changes.
+- **No arbitrary evaluation.** YAML anchors, aliases and tags are rejected;
+  OTTL statements go through a bounded lexer/parser and an explicit function
+  registry. No `eval`, `exec`, `pickle`, subprocesses or network calls.
+- **Bounded resource consumption.** Hard limits on nesting depth, AST depth,
+  token count, source length, string length, decode size and map flatten size.
+  Nested-quantifier regexes are rejected as `OTTL-REGEX-RISK`.
+- **No secret disclosure in reports.** Detected values are replaced by short
+  masked prefixes and truncated SHA-256 digests. Raw secrets never appear in
+  text, JSON or SARIF output.
+- **Deterministic fingerprints.** Findings use SHA-256 partial fingerprints
+  over rule, statement, witness and detail so SARIF diffing is stable.
 
-## Out of scope
+## Supported versions
 
-- Semantic evaluation of OTTL against real telemetry.
-- Runtime collector behavior.
-- Policy decisions about which findings an organization should ignore. Use
-  `--min-severity`, `--fail-on`, and SARIF suppressions for that.
+| Version | Supported |
+| --- | --- |
+| 1.0.x | Yes |
+
+## Hardening recommendations for users
+
+- Prefer explicit `keep_keys` allowlists over denylist regexes for sensitive data.
+- Enable `redact_all_types: true` when ingesting `bytesValue` payloads.
+- Use `error_mode: propagate` in staging to expose hidden statement failures.
+- Guard optional attribute paths with `IsMap`/`IsString` conditions.
+
+---
+Baysöz Labs <baysozlabs@proton.me>

@@ -1,65 +1,77 @@
-# Market research — baysoz-ottlproof
+<!-- Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>; SPDX-License-Identifier: MIT -->
+# Market Research — baysoz-ottlproof
 
-Researched 2026-12-05. Sources were GitHub repository search, the OpenTelemetry
-Collector documentation, and the OTTL specification. The goal was to find a
-systems-observability gap that is real, narrow enough to converge on, and not
-already covered by the 77 existing Baysöz Labs repositories.
+**Attribution: Baysöz Labs <baysozlabs@proton.me>**
 
-## Problem
+## Executive thesis
 
-OTTL (OpenTelemetry Transformation Language) is the configuration language inside
-the Collector `transform` and `filter` processors. Collector configs are validated
-at runtime, not at PR time: a typo in a function name, an argument of the wrong
-type, a path that does not exist in the selected context, or a context mix such as
-`set(log.body, span.name)` usually fails only after deploy. The failure mode is
-silent data loss or a processor that drops the whole pipeline.
+OpenTelemetry Transformation Language (OTTL) is the de facto policy language of the
+OpenTelemetry Collector: it drives `transform`, `filter`, `tailsampling`, `routing`,
+`redaction` and `attributes` processors. Unlike PromQL, LogQL or CEL, OTTL executes
+*imperative mutations* over live telemetry records with a configurable `error_mode`.
+A malformed or under-specified OTTL statement therefore does not merely fail a query:
+it silently drops a redaction, copies a secret into a new attribute, writes a
+high-cardinality value into a resource attribute, or aborts a record. There is no
+offline dry-run executor that binds a collector config to adversarial OTLP witnesses
+and enforces deterministic SARIF 2.1.0 CI gates.
 
-Existing tooling coverage:
+`baysoz-ottlproof` fills that gap. It is an offline, stdlib-only Python 3.13+
+adversarial oracle that parses OTTL, simulates full processor chains on 26 hostile
+OTLP witnesses, proves redaction/cardinality/error-mode properties, and emits
+text, JSON and SARIF 2.1.0 reports.
 
-| Tool | What it does | Gap |
-| --- | --- | --- |
-| `elastic/ottl-playground` (~25★) | Interactive browser playground for OTTL evaluation | Not a CI gate, not offline, no SARIF, no repository-level static analysis |
-| `telemetrydrops/ottl-cli` (~4★) | Small OTTL execution helper | Execution-oriented, not a conformance oracle |
-| `baysoz-otelgate` (existing Baysöz repo) | Collector config linting | Does not parse or type-check OTTL statements |
-| Collector `--config` validation | Runtime config check | Requires the collector binary, no OTTL type model, no SARIF |
+## Live ecosystem evidence (2026-12-28)
 
-No maintained, offline, dependency-free OTTL static analyzer with deterministic
-SARIF output was found. That is the gap.
+Repository landscape mined via `gh search repos --sort stars`:
 
-## Solution
+| Repository | Stars | Relevance |
+| --- | ---: | --- |
+| `open-telemetry/opentelemetry-collector` | 7,933 | Core collector; OTTL is its configuration execution layer |
+| `open-telemetry/opentelemetry-collector-contrib` | 5,123 | Hosts `pkg/ottl`, `processor/transform`, `processor/redaction` |
+| `grafana/alloy` | 3,809 | Collector distribution with programmable pipelines |
+| `dash0hq/otelbin` | 591 | Visual config editor; no offline adversarial witness execution |
+| `starkross/augur` | 67 | OPA/Rego static collector config linter; no OTTL record simulation |
 
-`baysoz-ottlproof` parses OTTL without executing it, infers signal context from the
-paths in each statement, resolves paths against a schema for `log`, `span`,
-`spanevent`, `metric`, `datapoint`, `profile`, `resource`, and `scope`, applies a
-21-rule conformance catalogue, and emits text, JSON, or SARIF 2.1.0.
+Open issues mined via `gh search issues --repo open-telemetry/opentelemetry-collector-contrib`
+and cross-ecosystem `gh search issues` demonstrate unresolved, concrete pain points:
 
-Differentiators:
+1. **Unobservable statement failures** — `[pkg/ottl] Statement and condition failures with error_mode: ignore are not observable` (opened 2026-10-19). Under `ignore`, a broken redaction statement is indistinguishable from a successful one.
+2. **Parser complexity denial of service** — `[pkg/ottl] Parsing a condition with nested parentheses takes quadratic time, and very deep nesting crashes with a fatal stack overflow` (2026-11-13). Tooling must enforce bounded nesting before CI consumes a config.
+3. **Redaction blind spots** — `[processor/redaction] Scan bytesValue attributes and log bodies as decoded text (redact_all_types matches base64 today)` (2026-12-01), `[processor/redaction] Span link attributes are not redacted` (2026-11-19), `[processor/redaction] Hash secrets and personal data with a maintained rule set instead of hand-written regexes` (2026-12-06), `[processor/redaction] db_sanitizer ignores attributes for opensearch and es` (2026-10-14).
+4. **Unicode and key normalization** — `[pkg/ottl] Add a converter for Unicode normalization and case folding` (2026-11-27) and `[pkg/ottl] Add optional collision handling to MapKeys` (2026-12-10). Non-normalized headers and confusable keys defeat exact-key redaction.
+5. **Context and condition semantics** — `[pkg/ottl] setting higher contexts in OTTL can result in unexpected transformations`, `[processor/transform] custom functions does not work in global conditions` (2026-12-17), `[pkg/ottl] Infer context from functions when a condition or statement has no paths` (2026-12-07), `[OTTL] Add support for trailing comma` (2026-12-07).
+6. **Demand for offline validation** — `Processor Config Validation and Dry-Run CLI (LLM- and CI-Friendly)` (2026-10-01), `[processor/cardinalityguardian] Add observe mode that reports high-cardinality labels with recommendations` (2026-10-13), and the multi-tenant `mctl-gitops` spike `Can stable OTTL in the OpenTelemetry Collector be used to filter, redact and cut telemetry cost in the multi-tenant observability pipeline?` (2026-10-28).
+7. **`error_mode` migration risk** — `[processor/tailsampling] Change default error_mode to ignore` (2026-05-15) increases silent-failure exposure across collector distributions.
 
-1. **Offline and zero-dependency** — Python 3.13 standard library only. Runs in
-   air-gapped CI and inside distroless build images.
-2. **Conformance, not execution** — no collector, no sample telemetry, no network.
-3. **Deterministic output** — stable ordering and byte-identical reports for the
-   same input, which makes golden-file and diff-based CI gates practical.
-4. **Safety rules in the same pass** — hard-coded secret detection, RE2
-   compatibility checks (Go's regex engine rejects lookaround/backreferences),
-   enum validation, and context-conflict detection.
-5. **Collector YAML aware** — extracts `processors.*.statements` from real
-   collector configuration without a YAML dependency.
-6. **SARIF-native** — drops directly into GitHub code scanning and other SARIF
-   consumers.
+## Differentiation from adjacent Baysöz Labs tooling
 
-## Non-redundancy check
+The existing Baysöz Labs observability portfolio includes `baysoz-collectorcfg`
+(pipeline-graph topology, security and reliability), `baysoz-celguard` (CEL
+admission policies), `baysoz-logqlgate` (LogQL static conformance),
+`baysoz-promqlguard` (PromQL cost and correctness), `baysoz-telemleak`
+(payload secret/PII scanning) and `baysoz-cardguard` (Prometheus label risk).
+None of them parse or execute OTTL statements, model `error_mode` propagation,
+evaluate `where` condition fallthrough, or provide an OTTL config dry-run with
+adversarial witnesses. `baysoz-ottlproof` is complementary and non-redundant.
 
-The existing portfolio contains conformance oracles for other formats and
-`baysoz-otelgate` for collector pipeline wiring, but nothing that understands OTTL
-semantics. This project is the missing static-analysis layer between collector YAML
-linting and runtime execution.
+## Why now (2026–2027)
 
-## Success criteria
+- OTTL-related components are queued for `Stable` promotion
+  (`Promote OTTL-related components to Stable`, 2025-11-26), making statement
+  contracts a production CI concern rather than an experimental footnote.
+- Regulated multi-tenant telemetry pipelines increasingly rely on OTTL for
+  data minimization; a silent redaction failure is a reportable data exposure.
+- AI-assisted config generation ("LLM- and CI-Friendly" dry-run issue) produces
+  novel failure modes: wrong-case function names, wrong arity, deep nested
+  conditions and trailing commas. Deterministic offline gating is the only
+  reliable countermeasure.
 
-- All 21 rules have a dedicated trigger test (`test_every_rule_has_a_trigger`).
-- Clean fixture has zero findings; adversarial fixture triggers every rule that can
-  be represented without committing a secret literal.
-- `ruff --select E,F,W,S,B`, `pytest`, and `semgrep --config p/default` are clean.
-- Reports include the Baysöz Labs attribution and the contact address.
-- Published as `yazilimbaysoz-svg/baysoz-ottlproof` with topics and CI.
+## Design constraints
+
+Python 3.13+, zero third-party runtime dependencies, no local LLMs, no background
+services, no network access at audit time. Deterministic byte-stable reports with
+masked evidence and stable partial fingerprints make the tool safe to run on
+sensitive production-derived fixtures inside CI.
+
+---
+Baysöz Labs <baysozlabs@proton.me>

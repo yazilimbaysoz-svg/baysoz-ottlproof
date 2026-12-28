@@ -1,4 +1,6 @@
-"""Module entry point for ``python -m baysoz_ottlproof``."""
+# Copyright (c) 2026 Baysöz Labs <baysozlabs@proton.me>
+# SPDX-License-Identifier: MIT
+"""Module entry point — Baysöz Labs <baysozlabs@proton.me>."""
 
 from __future__ import annotations
 
