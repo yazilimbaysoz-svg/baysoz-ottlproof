@@ -22,12 +22,14 @@ jobs:
           python-version: "3.13"
       - name: Install package and test tooling
         run: |
-          uv venv
-          uv pip install -e . pytest ruff
+          uv venv --clear
+          uv pip install -e . pytest ruff semgrep
       - name: Unit and adversarial-witness tests
         run: uv run pytest -q
       - name: Lint and static security checks
         run: uv run ruff check --select E,F,W,S,B .
+      - name: Semgrep default ruleset
+        run: uv run semgrep --config p/default --error .
       - name: Audit vulnerable example (gate must fail)
         run: |
           set +e
